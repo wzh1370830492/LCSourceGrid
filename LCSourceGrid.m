@@ -1298,6 +1298,12 @@ static UIButton *LCSGMakeGlassCircleButton(NSString *symbolName, CGFloat size) {
 @property (nonatomic, strong) UIRefreshControl *refreshControl;
 
 @property (nonatomic, strong) NSArray<LCSGAppItem *> *displayedApps;
+// Pagination: displayedApps always holds the full filtered list (search uses
+// all of it); only visibleCount items are handed to the collection view.
+// First paint shows 200, then batches of 500 are appended in the background
+// so a 20k+ source does not block the UI on one giant reloadData/layout.
+@property (nonatomic, assign) NSUInteger visibleCount;
+@property (nonatomic, assign) NSUInteger paginationGeneration;
 @end
 
 @implementation LCSGOverlayViewController
@@ -1312,6 +1318,8 @@ static UIButton *LCSGMakeGlassCircleButton(NSString *symbolName, CGFloat size) {
         _selectedPillIndex = 0;
         _searchQuery = @"";
         _displayedApps = @[];
+        _visibleCount = 0;
+        _paginationGeneration = 0;
     }
     return self;
 }
@@ -1731,7 +1739,51 @@ static UIButton *LCSGMakeGlassCircleButton(NSString *symbolName, CGFloat size) {
     }
 
     [_pillCollectionView reloadData];
+
+    // Pagination reset: searching shows every match at once (search already
+    // ran over the full list above); browsing starts at 200 and grows.
+    self.paginationGeneration += 1;
+    if (self.searchQuery.length > 0 || [self isShowingSourceList]) {
+        self.visibleCount = self.displayedApps.count;
+    } else {
+        self.visibleCount = MIN((NSUInteger)200, self.displayedApps.count);
+    }
     [_mainCollectionView reloadData];
+    [self scheduleNextPaginationBatch];
+}
+
+// Append the next batch (500) after a short delay, repeat until the full
+// list is visible. Generation guard drops batches from a stale rebuild
+// (new search / pill switch / refresh) so counts never mix.
+- (void)scheduleNextPaginationBatch {
+    if (self.searchQuery.length > 0 || [self isShowingSourceList]) return;
+    if (self.visibleCount >= self.displayedApps.count) return;
+    NSUInteger generation = self.paginationGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.paginationGeneration != generation) return;
+        if (strongSelf.searchQuery.length > 0 || [strongSelf isShowingSourceList]) return;
+        NSUInteger oldCount = strongSelf.visibleCount;
+        NSUInteger total = strongSelf.displayedApps.count;
+        if (oldCount >= total) return;
+        NSUInteger newCount = MIN(oldCount + 500, total);
+        strongSelf.visibleCount = newCount;
+        NSMutableArray<NSIndexPath *> *paths = [NSMutableArray arrayWithCapacity:newCount - oldCount];
+        for (NSUInteger i = oldCount; i < newCount; i++) {
+            [paths addObject:[NSIndexPath indexPathForItem:(NSInteger)i inSection:0]];
+        }
+        @try {
+            [strongSelf.mainCollectionView performBatchUpdates:^{
+                [strongSelf.mainCollectionView insertItemsAtIndexPaths:paths];
+            } completion:nil];
+        } @catch (NSException *e) {
+            [strongSelf.mainCollectionView reloadData];
+        }
+        [strongSelf scheduleNextPaginationBatch];
+    });
 }
 
 - (void)reloadSourcesForce:(BOOL)force {
@@ -1841,7 +1893,7 @@ static UIButton *LCSGMakeGlassCircleButton(NSString *symbolName, CGFloat size) {
     if ([self isShowingSourceList]) {
         return (NSInteger)[LCSGSourceManager shared].repos.count;
     }
-    return (NSInteger)self.displayedApps.count;
+    return (NSInteger)MIN(self.visibleCount, self.displayedApps.count);
 }
 
 - (__kindof UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
